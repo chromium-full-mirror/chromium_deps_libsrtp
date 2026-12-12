@@ -235,6 +235,10 @@ static srtp_err_status_t srtp_cryptex_unprotect_init(
         *inuse = 0;
     }
 
+    if (stream->require_cryptex && !*inuse && hdr->x == 1) {
+        return srtp_err_status_cryptex_err;
+    }
+
     if (*inuse) {
         srtp_hdr_xtnd_t *xtn_hdr = srtp_get_rtp_xtn_hdr(hdr);
         *enc_start -=
@@ -664,7 +668,8 @@ static srtp_err_status_t srtp_stream_clone(
     srtp_session_keys_t *session_keys = NULL;
     const srtp_session_keys_t *template_session_keys = NULL;
 
-    debug_print(mod_srtp, "cloning stream (SSRC: 0x%08x)", (unsigned int) ntohl(ssrc));
+    debug_print(mod_srtp, "cloning stream (SSRC: 0x%08x)",
+                (unsigned int)ntohl(ssrc));
 
     /* allocate srtp stream and set str_ptr */
     str = (srtp_stream_ctx_t *)srtp_crypto_alloc(sizeof(srtp_stream_ctx_t));
@@ -1647,85 +1652,80 @@ static srtp_err_status_t srtp_process_header_encryption(
     srtp_hdr_xtnd_t *xtn_hdr,
     srtp_session_keys_t *session_keys)
 {
-    srtp_err_status_t status;
     uint8_t keystream[257]; /* Maximum 2 bytes header + 255 bytes data. */
-    int keystream_pos;
     uint8_t *xtn_hdr_data = ((uint8_t *)xtn_hdr) + octets_in_rtp_xtn_hdr;
-    uint8_t *xtn_hdr_end =
+    const uint8_t *xtn_hdr_end =
         xtn_hdr_data + (ntohs(xtn_hdr->length) * sizeof(uint32_t));
+    const uint8_t *keystream_cursor = xtn_hdr_data;
+    uint16_t profile = ntohs(xtn_hdr->profile_specific);
+    size_t header_len;
 
-    if (ntohs(xtn_hdr->profile_specific) == 0xbede) {
-        /* RFC 5285, section 4.2. One-Byte Header */
-        while (xtn_hdr_data < xtn_hdr_end) {
-            uint8_t xid = (*xtn_hdr_data & 0xf0) >> 4;
-            unsigned int xlen = (*xtn_hdr_data & 0x0f) + 1;
-            uint32_t xlen_with_header = 1 + xlen;
+    if (profile == xtn_hdr_one_byte_profile) {
+        header_len = 1;
+    } else if ((profile & 0xfff0) == xtn_hdr_two_byte_profile) {
+        header_len = 2;
+    } else {
+        return srtp_err_status_parse_err;
+    }
+
+    while (xtn_hdr_data < xtn_hdr_end) {
+        uint8_t first_byte = *xtn_hdr_data;
+        uint8_t id;
+        size_t data_len;
+
+        /* Each padding byte is zero in both formats (RFC 8285, 4.1.2). */
+        if (first_byte == 0) {
             xtn_hdr_data++;
+            continue;
+        }
 
-            if (xtn_hdr_data + xlen > xtn_hdr_end)
-                return srtp_err_status_parse_err;
-
-            if (xid == 15) {
-                /* found header 15, stop further processing. */
+        if (header_len == 1) {
+            id = first_byte >> 4;
+            /* ID 0 with a nonzero length and reserved ID 15 end parsing. */
+            if (id == 0 || id == 15) {
                 break;
             }
-
-            status = srtp_cipher_output(session_keys->rtp_xtn_hdr_cipher,
-                                        keystream, &xlen_with_header);
-            if (status)
-                return srtp_err_status_cipher_fail;
-
-            if (srtp_protect_extension_header(stream, xid)) {
-                keystream_pos = 1;
-                while (xlen > 0) {
-                    *xtn_hdr_data ^= keystream[keystream_pos++];
-                    xtn_hdr_data++;
-                    xlen--;
-                }
-            } else {
-                xtn_hdr_data += xlen;
-            }
-
-            /* skip padding bytes. */
-            while (xtn_hdr_data < xtn_hdr_end && *xtn_hdr_data == 0) {
-                xtn_hdr_data++;
-            }
-        }
-    } else if ((ntohs(xtn_hdr->profile_specific) & 0xfff0) == 0x1000) {
-        /* RFC 5285, section 4.3. Two-Byte Header */
-        while (xtn_hdr_data + 1 < xtn_hdr_end) {
-            uint8_t xid = *xtn_hdr_data;
-            unsigned int xlen = *(xtn_hdr_data + 1);
-            uint32_t xlen_with_header = 2 + xlen;
-            xtn_hdr_data += 2;
-
-            if (xtn_hdr_data + xlen > xtn_hdr_end)
+            data_len = (first_byte & 0x0f) + 1;
+        } else {
+            if ((size_t)(xtn_hdr_end - xtn_hdr_data) < header_len) {
                 return srtp_err_status_parse_err;
-
-            status = srtp_cipher_output(session_keys->rtp_xtn_hdr_cipher,
-                                        keystream, &xlen_with_header);
-            if (status)
-                return srtp_err_status_cipher_fail;
-
-            if (xlen > 0 && srtp_protect_extension_header(stream, xid)) {
-                keystream_pos = 2;
-                while (xlen > 0) {
-                    *xtn_hdr_data ^= keystream[keystream_pos++];
-                    xtn_hdr_data++;
-                    xlen--;
-                }
-            } else {
-                xtn_hdr_data += xlen;
             }
-
-            /* skip padding bytes. */
-            while (xtn_hdr_data < xtn_hdr_end && *xtn_hdr_data == 0) {
-                xtn_hdr_data++;
-            }
+            id = first_byte;
+            data_len = xtn_hdr_data[1];
         }
-    } else {
-        /* unsupported extension header format. */
-        return srtp_err_status_parse_err;
+        xtn_hdr_data += header_len;
+        if (data_len > (size_t)(xtn_hdr_end - xtn_hdr_data)) {
+            return srtp_err_status_parse_err;
+        }
+
+        if (data_len > 0 && srtp_protect_extension_header(stream, id)) {
+            /* Clear octets still occupy keystream positions (RFC 6904). */
+            size_t skip = (size_t)(xtn_hdr_data - keystream_cursor);
+            while (skip > sizeof(keystream) - data_len) {
+                uint32_t discard_len =
+                    (uint32_t)(skip < sizeof(keystream) ? skip
+                                                        : sizeof(keystream));
+                uint32_t discarded = discard_len;
+                srtp_err_status_t status = srtp_cipher_output(
+                    session_keys->rtp_xtn_hdr_cipher, keystream, &discarded);
+                if (status || discarded != discard_len) {
+                    return srtp_err_status_cipher_fail;
+                }
+                skip -= discard_len;
+            }
+
+            uint32_t output_len = (uint32_t)(skip + data_len);
+            srtp_err_status_t status = srtp_cipher_output(
+                session_keys->rtp_xtn_hdr_cipher, keystream, &output_len);
+            if (status || output_len != skip + data_len) {
+                return srtp_err_status_cipher_fail;
+            }
+            for (size_t i = 0; i < data_len; i++) {
+                xtn_hdr_data[i] ^= keystream[skip + i];
+            }
+            keystream_cursor = xtn_hdr_data + data_len;
+        }
+        xtn_hdr_data += data_len;
     }
 
     return srtp_err_status_ok;
@@ -2088,7 +2088,7 @@ static srtp_err_status_t srtp_protect_aead(srtp_ctx_t *ctx,
 
     status = srtp_cipher_set_iv(session_keys->rtp_cipher, (uint8_t *)&iv,
                                 srtp_direction_encrypt);
-    if (!status && session_keys->rtp_xtn_hdr_cipher) {
+    if (!status && session_keys->rtp_xtn_hdr_cipher && !cryptex_inuse) {
         iv.v32[0] = 0;
         iv.v32[1] = hdr->ssrc;
         iv.v64[1] = est;
@@ -2099,7 +2099,7 @@ static srtp_err_status_t srtp_protect_aead(srtp_ctx_t *ctx,
         return srtp_err_status_cipher_fail;
     }
 
-    if (xtn_hdr && session_keys->rtp_xtn_hdr_cipher) {
+    if (xtn_hdr && session_keys->rtp_xtn_hdr_cipher && !cryptex_inuse) {
         /*
          * extensions header encryption RFC 6904
          */
@@ -2237,7 +2237,8 @@ static srtp_err_status_t srtp_unprotect_aead(srtp_ctx_t *ctx,
         return status;
     }
 
-    if (!(enc_start <= (uint8_t *)hdr + (*pkt_octet_len - tag_len - mki_size)))
+    if ((unsigned int)tag_len + mki_size > *pkt_octet_len ||
+        !(enc_start <= (uint8_t *)hdr + (*pkt_octet_len - tag_len - mki_size)))
         return srtp_err_status_parse_err;
     /*
      * We pass the tag down to the cipher when doing GCM mode
@@ -2297,7 +2298,7 @@ static srtp_err_status_t srtp_unprotect_aead(srtp_ctx_t *ctx,
         return status;
     }
 
-    if (xtn_hdr && session_keys->rtp_xtn_hdr_cipher) {
+    if (xtn_hdr && session_keys->rtp_xtn_hdr_cipher && !cryptex_inuse) {
         /*
          * extensions header encryption RFC 6904
          */
@@ -2610,7 +2611,7 @@ srtp_err_status_t srtp_protect_mki(srtp_ctx_t *ctx,
 #endif
         status = srtp_cipher_set_iv(session_keys->rtp_cipher, (uint8_t *)&iv,
                                     srtp_direction_encrypt);
-        if (!status && session_keys->rtp_xtn_hdr_cipher) {
+        if (!status && session_keys->rtp_xtn_hdr_cipher && !cryptex_inuse) {
             status = srtp_cipher_set_iv(session_keys->rtp_xtn_hdr_cipher,
                                         (uint8_t *)&iv, srtp_direction_encrypt);
         }
@@ -2627,7 +2628,7 @@ srtp_err_status_t srtp_protect_mki(srtp_ctx_t *ctx,
         iv.v64[1] = be64_to_cpu(est);
         status = srtp_cipher_set_iv(session_keys->rtp_cipher, (uint8_t *)&iv,
                                     srtp_direction_encrypt);
-        if (!status && session_keys->rtp_xtn_hdr_cipher) {
+        if (!status && session_keys->rtp_xtn_hdr_cipher && !cryptex_inuse) {
             status = srtp_cipher_set_iv(session_keys->rtp_xtn_hdr_cipher,
                                         (uint8_t *)&iv, srtp_direction_encrypt);
         }
@@ -2659,7 +2660,7 @@ srtp_err_status_t srtp_protect_mki(srtp_ctx_t *ctx,
         }
     }
 
-    if (xtn_hdr && session_keys->rtp_xtn_hdr_cipher) {
+    if (xtn_hdr && session_keys->rtp_xtn_hdr_cipher && !cryptex_inuse) {
         /*
          * extensions header encryption RFC 6904
          */
@@ -2782,7 +2783,7 @@ srtp_err_status_t srtp_unprotect_mki(srtp_ctx_t *ctx,
         if (ctx->stream_template != NULL) {
             stream = ctx->stream_template;
             debug_print(mod_srtp, "using provisional stream (SSRC: 0x%08x)",
-                        (unsigned int) ntohl(hdr->ssrc));
+                        (unsigned int)ntohl(hdr->ssrc));
 
 /*
  * set estimated packet index to sequence number from header,
@@ -2904,6 +2905,9 @@ srtp_err_status_t srtp_unprotect_mki(srtp_ctx_t *ctx,
     est = be64_to_cpu(est << 16);
 #endif
 
+    if (tag_len + mki_size > (unsigned int)*pkt_octet_len)
+        return srtp_err_status_parse_err;
+
     /*
      * find starting point for decryption and length of data to be
      * decrypted - the encrypted portion starts after the rtp header
@@ -3012,7 +3016,7 @@ srtp_err_status_t srtp_unprotect_mki(srtp_ctx_t *ctx,
         break;
     }
 
-    if (xtn_hdr && session_keys->rtp_xtn_hdr_cipher) {
+    if (xtn_hdr && session_keys->rtp_xtn_hdr_cipher && !cryptex_inuse) {
         /* extensions header encryption RFC 6904 */
         status = srtp_process_header_encryption(stream, xtn_hdr, session_keys);
         if (status) {
@@ -4547,7 +4551,7 @@ srtp_err_status_t srtp_unprotect_rtcp_mki(srtp_t ctx,
 
             debug_print(mod_srtp,
                         "srtcp using provisional stream (SSRC: 0x%08x)",
-                        (unsigned int) ntohl(hdr->ssrc));
+                        (unsigned int)ntohl(hdr->ssrc));
         } else {
             /* no template stream, so we return an error */
             return srtp_err_status_no_ctx;
@@ -5128,6 +5132,7 @@ static int set_cryptex_from_template_cb(srtp_stream_t stream, void *raw_data)
     if (stream->session_keys[0].rtp_auth ==
         data->template->session_keys[0].rtp_auth) {
         stream->use_cryptex = data->template->use_cryptex;
+        stream->require_cryptex = data->template->require_cryptex;
     }
 
     return 0;
@@ -5158,12 +5163,55 @@ srtp_err_status_t srtp_set_stream_use_cryptex(srtp_t session,
         if (session->stream_template == NULL) {
             return srtp_err_status_bad_param;
         }
+        if (enable && ssrc->type == ssrc_any_outbound &&
+            session->stream_template->enc_xtn_hdr_count > 0) {
+            return srtp_err_status_bad_param;
+        }
         session->stream_template->use_cryptex = enable != 0;
         data.template = session->stream_template;
         srtp_stream_list_for_each(session->stream_list,
                                   set_cryptex_from_template_cb, &data);
         break;
     }
+    default:
+        return srtp_err_status_bad_param;
+    }
+
+    return srtp_err_status_ok;
+}
+
+srtp_err_status_t srtp_set_stream_require_cryptex(srtp_t session,
+                                                  const srtp_ssrc_t *ssrc,
+                                                  int enable)
+{
+    srtp_stream_t stream;
+
+    if (session == NULL || ssrc == NULL) {
+        return srtp_err_status_bad_param;
+    }
+
+    switch (ssrc->type) {
+    case ssrc_specific:
+        stream = srtp_get_stream(session, htonl(ssrc->value));
+        if (stream == NULL) {
+            return srtp_err_status_bad_param;
+        }
+        stream->require_cryptex = enable != 0;
+        break;
+    case ssrc_any_inbound: {
+        struct set_cryptex_from_template_data data;
+
+        if (session->stream_template == NULL) {
+            return srtp_err_status_bad_param;
+        }
+        session->stream_template->require_cryptex = enable != 0;
+        data.template = session->stream_template;
+        srtp_stream_list_for_each(session->stream_list,
+                                  set_cryptex_from_template_cb, &data);
+        break;
+    }
+    case ssrc_any_outbound:
+        // Requiring cryptex is not possible for outbound SSRCs, fall through.
     default:
         return srtp_err_status_bad_param;
     }

@@ -75,6 +75,8 @@ srtp_err_status_t srtp_validate_gcm_cryptex(void);
 #endif
 srtp_err_status_t srtp_validate_encrypted_extensions_headers(void);
 
+srtp_err_status_t srtp_validate_encrypted_extension_padding(void);
+
 #ifdef GCM
 srtp_err_status_t srtp_validate_encrypted_extensions_headers_gcm(void);
 #endif
@@ -91,8 +93,12 @@ srtp_err_status_t srtp_dealloc_big_policy(srtp_policy_t *list);
 
 srtp_err_status_t srtp_test_empty_payload(void);
 
+srtp_err_status_t srtp_test_unprotect_short_packet_auth_only(void);
+
 #ifdef GCM
 srtp_err_status_t srtp_test_empty_payload_gcm(void);
+
+srtp_err_status_t srtp_test_unprotect_short_packet_gcm_mki(void);
 #endif
 
 srtp_err_status_t srtp_test_remove_stream(void);
@@ -114,6 +120,10 @@ srtp_err_status_t srtp_test_set_sender_roc(void);
 srtp_err_status_t srtp_test_cryptex_csrc_but_no_extension_header(void);
 
 srtp_err_status_t srtp_test_cryptex_disable(void);
+
+srtp_err_status_t srtp_test_require_cryptex(void);
+
+srtp_err_status_t srtp_test_cryptex_and_enc_xtn_hdr(void);
 
 double srtp_bits_per_second(int msg_len_octets, const srtp_policy_t *policy);
 
@@ -532,6 +542,14 @@ int main(int argc, char *argv[])
             exit(1);
         }
 
+        printf("testing encrypted extension header padding\n");
+        if (srtp_validate_encrypted_extension_padding() == srtp_err_status_ok) {
+            printf("passed\n\n");
+        } else {
+            printf("failed\n");
+            exit(1);
+        }
+
 #ifdef GCM
         printf("testing srtp_protect and srtp_unprotect against "
                "reference packet with encrypted extension headers (GCM)\n");
@@ -583,10 +601,27 @@ int main(int argc, char *argv[])
             printf("failed\n");
             exit(1);
         }
+
+        printf("testing srtp_unprotect on short packet with auth only\n");
+        if (srtp_test_unprotect_short_packet_auth_only() ==
+            srtp_err_status_ok) {
+            printf("passed\n");
+        } else {
+            printf("failed\n");
+            exit(1);
+        }
 #ifdef GCM
         printf("testing srtp_protect and srtp_unprotect against "
                "packet with empty payload (GCM)\n");
         if (srtp_test_empty_payload_gcm() == srtp_err_status_ok) {
+            printf("passed\n");
+        } else {
+            printf("failed\n");
+            exit(1);
+        }
+
+        printf("testing srtp_unprotect_mki on short packet with GCM and MKI\n");
+        if (srtp_test_unprotect_short_packet_gcm_mki() == srtp_err_status_ok) {
             printf("passed\n");
         } else {
             printf("failed\n");
@@ -679,6 +714,22 @@ int main(int argc, char *argv[])
 
         printf("testing cryptex_disable()...");
         if (srtp_test_cryptex_disable() == srtp_err_status_ok) {
+            printf("passed\n");
+        } else {
+            printf("failed\n");
+            exit(1);
+        }
+
+        printf("testing require_cryptex()...");
+        if (srtp_test_require_cryptex() == srtp_err_status_ok) {
+            printf("passed\n");
+        } else {
+            printf("failed\n");
+            exit(1);
+        }
+
+        printf("testing cryptex_and_enc_xtn_hdr()...");
+        if (srtp_test_cryptex_and_enc_xtn_hdr() == srtp_err_status_ok) {
             printf("passed\n");
         } else {
             printf("failed\n");
@@ -2707,6 +2758,182 @@ srtp_err_status_t srtp_test_cryptex_disable(void)
     return srtp_err_status_ok;
 }
 
+srtp_err_status_t srtp_test_require_cryptex(void)
+{
+    srtp_policy_t policy;
+    memset(&policy, 0, sizeof(policy));
+    srtp_crypto_policy_set_rtp_default(&policy.rtp);
+    srtp_crypto_policy_set_rtcp_default(&policy.rtcp);
+    policy.ssrc.type = ssrc_any_outbound;
+    policy.ssrc.value = 0xcafebabe;
+    policy.key = test_key;
+    policy.window_size = 128;
+    policy.allow_repeat_tx = 0;
+    policy.next = NULL;
+
+    srtp_t srtp_snd, srtp_recv;
+    CHECK_OK(srtp_create(&srtp_snd, &policy));
+    CHECK_OK(srtp_set_stream_use_cryptex(srtp_snd, &policy.ssrc, 0));
+    /*
+     * requiring cryptex is not defined for the outbound wildcard ssrc.
+     */
+    CHECK_RETURN(srtp_set_stream_require_cryptex(srtp_snd, &policy.ssrc, 1),
+                 srtp_err_status_bad_param);
+    policy.ssrc.type = ssrc_any_inbound;
+    CHECK_OK(srtp_create(&srtp_recv, &policy));
+    CHECK_OK(srtp_set_stream_require_cryptex(srtp_recv, &policy.ssrc, 1));
+
+    int packet_len;
+    srtp_hdr_t *packet =
+        srtp_create_test_packet_ext_hdr(100, policy.ssrc.value, &packet_len);
+
+    CHECK_OK(srtp_protect(srtp_snd, packet, &packet_len));
+
+    CHECK_RETURN(srtp_unprotect(srtp_recv, packet, &packet_len),
+                 srtp_err_status_cryptex_err);
+
+    CHECK_OK(srtp_dealloc(srtp_snd));
+    CHECK_OK(srtp_dealloc(srtp_recv));
+    free(packet);
+
+    return srtp_err_status_ok;
+}
+
+static srtp_err_status_t create_cryptex_enc_xtn_hdr_session(
+    srtp_t *session,
+    srtp_profile_t profile,
+    unsigned char *key,
+    int cryptex,
+    int enc_xtn_hdr)
+{
+    int headers[] = { 1 };
+    srtp_policy_t policy;
+    memset(&policy, 0, sizeof(policy));
+    CHECK_OK(srtp_crypto_policy_set_from_profile_for_rtp(&policy.rtp, profile));
+    CHECK_OK(
+        srtp_crypto_policy_set_from_profile_for_rtcp(&policy.rtcp, profile));
+    policy.ssrc.type = ssrc_specific;
+    policy.ssrc.value = 0xcafebabe;
+    policy.key = key;
+    policy.window_size = 128;
+    if (enc_xtn_hdr) {
+        policy.enc_xtn_hdr = headers;
+        policy.enc_xtn_hdr_count = 1;
+    }
+    CHECK_OK(srtp_create(session, &policy));
+    CHECK_OK(srtp_set_stream_use_cryptex(*session, &policy.ssrc, cryptex));
+    return srtp_err_status_ok;
+}
+
+srtp_err_status_t srtp_test_cryptex_and_enc_xtn_hdr(void)
+{
+    // clang-format off
+    /* The CSRC looks like a header extension with an oversized length. */
+    char *ref =
+        "910f1238"
+        "decafbad"
+        "cafebabe"
+        "bedeffff"
+        "bede0001"
+        "11abcd00"
+        "abababab"
+        "abababab"
+        "abababab"
+        "abababab";
+    // clang-format on
+    const struct {
+        srtp_profile_t profile;
+        unsigned char *key;
+    } profiles[] = {
+        { srtp_profile_aes128_cm_sha1_80, test_key },
+#ifdef GCM
+        { srtp_profile_aead_aes_128_gcm, test_key_gcm },
+#endif
+    };
+
+    int headers[] = { 1 };
+    srtp_policy_t policy;
+    memset(&policy, 0, sizeof(policy));
+    srtp_crypto_policy_set_rtp_default(&policy.rtp);
+    srtp_crypto_policy_set_rtcp_default(&policy.rtcp);
+    policy.ssrc.type = ssrc_any_outbound;
+    policy.key = test_key;
+    policy.window_size = 128;
+    policy.enc_xtn_hdr = headers;
+    policy.enc_xtn_hdr_count = 1;
+
+    srtp_t session;
+    CHECK_OK(srtp_create(&session, &policy));
+    CHECK_RETURN(srtp_set_stream_use_cryptex(session, &policy.ssrc, 1),
+                 srtp_err_status_bad_param);
+    CHECK_OK(srtp_dealloc(session));
+
+    policy.ssrc.type = ssrc_any_inbound;
+    CHECK_OK(srtp_create(&session, &policy));
+    CHECK_OK(srtp_set_stream_use_cryptex(session, &policy.ssrc, 1));
+    CHECK_OK(srtp_dealloc(session));
+
+    for (size_t i = 0; i < sizeof(profiles) / sizeof(profiles[0]); i++) {
+        srtp_t snd_both, snd_cryptex, snd_enc, recv_both, recv_cryptex;
+        CHECK_OK(create_cryptex_enc_xtn_hdr_session(
+            &snd_both, profiles[i].profile, profiles[i].key, 1, 1));
+        CHECK_OK(create_cryptex_enc_xtn_hdr_session(
+            &snd_cryptex, profiles[i].profile, profiles[i].key, 1, 0));
+        CHECK_OK(create_cryptex_enc_xtn_hdr_session(
+            &snd_enc, profiles[i].profile, profiles[i].key, 0, 1));
+        CHECK_OK(create_cryptex_enc_xtn_hdr_session(
+            &recv_both, profiles[i].profile, profiles[i].key, 1, 1));
+        CHECK_OK(create_cryptex_enc_xtn_hdr_session(
+            &recv_cryptex, profiles[i].profile, profiles[i].key, 1, 0));
+
+        char reference[1400];
+        int ref_len =
+            hex_string_to_octet_string(reference, ref, sizeof(reference)) / 2;
+        char packet[1400];
+        int len;
+        /* First extension element's data. */
+        int xtn_data = 12 + 4 * (reference[0] & 0x0f) + 5;
+
+        /* Cryptex packet on a stream with both. */
+        memcpy(packet, reference, ref_len);
+        len = ref_len;
+        CHECK_OK(srtp_protect(snd_cryptex, packet, &len));
+        CHECK(srtp_get_xtn_profile((uint8_t *)packet) == 0xc0de);
+        CHECK_OK(srtp_unprotect(recv_both, packet, &len));
+        CHECK(len == ref_len);
+        CHECK_BUFFER_EQUAL(packet, reference, len);
+
+        /* RFC 6904 packet on a stream with both. */
+        reference[3] = 0x39;
+        memcpy(packet, reference, ref_len);
+        len = ref_len;
+        CHECK_OK(srtp_protect(snd_enc, packet, &len));
+        CHECK(srtp_get_xtn_profile((uint8_t *)packet) == 0xbede);
+        CHECK(memcmp(packet + xtn_data, reference + xtn_data, 2) != 0);
+        CHECK_OK(srtp_unprotect(recv_both, packet, &len));
+        CHECK(len == ref_len);
+        CHECK_BUFFER_EQUAL(packet, reference, len);
+
+        /* A sender with both uses cryptex only. */
+        reference[3] = 0x3a;
+        memcpy(packet, reference, ref_len);
+        len = ref_len;
+        CHECK_OK(srtp_protect(snd_both, packet, &len));
+        CHECK(srtp_get_xtn_profile((uint8_t *)packet) == 0xc0de);
+        CHECK_OK(srtp_unprotect(recv_cryptex, packet, &len));
+        CHECK(len == ref_len);
+        CHECK_BUFFER_EQUAL(packet, reference, len);
+
+        CHECK_OK(srtp_dealloc(snd_both));
+        CHECK_OK(srtp_dealloc(snd_cryptex));
+        CHECK_OK(srtp_dealloc(snd_enc));
+        CHECK_OK(srtp_dealloc(recv_both));
+        CHECK_OK(srtp_dealloc(recv_cryptex));
+    }
+
+    return srtp_err_status_ok;
+}
+
 #ifdef GCM
 /*
  * srtp_validate_gcm() verifies the correctness of libsrtp by comparing
@@ -3164,6 +3391,124 @@ srtp_err_status_t srtp_validate_gcm_cryptex(void)
 }
 
 #endif
+
+/*
+ * RFC 8285 padding and end-of-extension handling. The ciphertext uses the
+ * RFC 6904 Appendix A.2 keystream for SSRC 0xcafebabe and sequence 0x1234,
+ * with only the data bytes of ID 1 encrypted at their offsets in the body.
+ */
+srtp_err_status_t srtp_validate_encrypted_extension_padding(void)
+{
+    // clang-format off
+    static const struct {
+        uint8_t profile[2];
+        uint8_t plaintext[8];
+        uint8_t ciphertext[8];
+        srtp_err_status_t expected_status;
+    } vectors[] = {
+        /* One-byte elements with leading, inter-element and trailing padding. */
+        {
+            { 0xbe, 0xde },
+            { 0x00, 0x10, 0xa5, 0x00, 0x11, 0xa5, 0x5a, 0x00 },
+            { 0x00, 0x10, 0x6d, 0x00, 0x11, 0x24, 0x9d, 0x00 },
+            srtp_err_status_ok,
+        },
+        /* Reserved ID 15 stops parsing even when its length does not fit. */
+        {
+            { 0xbe, 0xde },
+            { 0x10, 0xa5, 0xff, 0x11, 0xa5, 0x5a, 0x00, 0x00 },
+            { 0x10, 0xbc, 0xff, 0x11, 0xa5, 0x5a, 0x00, 0x00 },
+            srtp_err_status_ok,
+        },
+        /* One-byte ID 0 with a nonzero length nibble also stops parsing. */
+        {
+            { 0xbe, 0xde },
+            { 0x10, 0xa5, 0x0a, 0x11, 0xa5, 0x5a, 0x00, 0x00 },
+            { 0x10, 0xbc, 0x0a, 0x11, 0xa5, 0x5a, 0x00, 0x00 },
+            srtp_err_status_ok,
+        },
+        /* Two-byte elements with a leading pad and three trailing pads. */
+        {
+            { 0x10, 0x00 },
+            { 0x00, 0x01, 0x02, 0xa5, 0x5a, 0x00, 0x00, 0x00 },
+            { 0x00, 0x01, 0x02, 0x44, 0x8e, 0x00, 0x00, 0x00 },
+            srtp_err_status_ok,
+        },
+        /* Single pads between two-byte elements and at the end. */
+        {
+            { 0x10, 0x00 },
+            { 0x02, 0x00, 0x00, 0x01, 0x02, 0x01, 0x5a, 0x00 },
+            { 0x02, 0x00, 0x00, 0x01, 0x02, 0x80, 0x9d, 0x00 },
+            srtp_err_status_ok,
+        },
+        /* A final nonzero byte is an ID with a missing length field. */
+        {
+            { 0x10, 0x00 },
+            { 0x02, 0x00, 0x00, 0x01, 0x02, 0x01, 0x5a, 0x03 },
+            { 0 },
+            srtp_err_status_parse_err,
+        },
+        /* A length field extends beyond the two-byte extension body. */
+        {
+            { 0x10, 0x00 },
+            { 0x02, 0x00, 0x00, 0x01, 0x04, 0x01, 0x5a, 0x00 },
+            { 0 },
+            srtp_err_status_parse_err,
+        },
+    };
+    uint8_t plaintext[28] = {
+        0x90, 0x0f, 0x12, 0x34, 0xde, 0xca, 0xfb, 0xad,
+        0xca, 0xfe, 0xba, 0xbe, 0x00, 0x00, 0x00, 0x02,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0xab, 0xab, 0xab, 0xab,
+    };
+    // clang-format on
+    const size_t profile_offset = 12;
+    const size_t body_offset = 16;
+    int headers[] = { 1 };
+    srtp_policy_t policy;
+
+    memset(&policy, 0, sizeof(policy));
+    srtp_crypto_policy_set_rtp_default(&policy.rtp);
+    srtp_crypto_policy_set_rtcp_default(&policy.rtcp);
+    policy.ssrc.type = ssrc_specific;
+    policy.ssrc.value = 0xcafebabe;
+    policy.key = test_key;
+    policy.window_size = 128;
+    policy.enc_xtn_hdr = headers;
+    policy.enc_xtn_hdr_count = 1;
+
+    for (size_t i = 0; i < sizeof(vectors) / sizeof(vectors[0]); i++) {
+        uint8_t packet[sizeof(plaintext) + SRTP_MAX_TRAILER_LEN];
+        int len = sizeof(plaintext);
+        srtp_t sender;
+
+        memcpy(plaintext + profile_offset, vectors[i].profile,
+               sizeof(vectors[i].profile));
+        memcpy(plaintext + body_offset, vectors[i].plaintext,
+               sizeof(vectors[i].plaintext));
+        memcpy(packet, plaintext, sizeof(plaintext));
+
+        CHECK_OK(srtp_create(&sender, &policy));
+        CHECK_RETURN(srtp_protect(sender, packet, &len),
+                     vectors[i].expected_status);
+        CHECK_OK(srtp_dealloc(sender));
+
+        if (vectors[i].expected_status == srtp_err_status_ok) {
+            srtp_t receiver;
+            CHECK_BUFFER_EQUAL((const char *)packet + body_offset,
+                               (const char *)vectors[i].ciphertext,
+                               sizeof(vectors[i].ciphertext));
+            CHECK_OK(srtp_create(&receiver, &policy));
+            CHECK_OK(srtp_unprotect(receiver, packet, &len));
+            CHECK(len == sizeof(plaintext));
+            CHECK_BUFFER_EQUAL((char *)packet, (char *)plaintext, len);
+            CHECK_OK(srtp_dealloc(receiver));
+        }
+    }
+
+    return srtp_err_status_ok;
+}
 
 /*
  * Test vectors taken from RFC 6904, Appendix A
@@ -3764,6 +4109,49 @@ srtp_err_status_t srtp_test_empty_payload(void)
     return srtp_err_status_ok;
 }
 
+srtp_err_status_t srtp_test_unprotect_short_packet_auth_only(void)
+{
+    srtp_t srtp_recv;
+    srtp_err_status_t status;
+    int len;
+    srtp_policy_t policy;
+    srtp_hdr_t *mesg;
+
+    memset(&policy, 0, sizeof(policy));
+    srtp_crypto_policy_set_null_cipher_hmac_sha1_80(&policy.rtp);
+    srtp_crypto_policy_set_null_cipher_hmac_sha1_80(&policy.rtcp);
+    policy.rtp.auth_tag_len = 20;
+    policy.ssrc.type = ssrc_any_inbound;
+    policy.key = test_key;
+    policy.window_size = 128;
+    policy.allow_repeat_tx = 0;
+    policy.next = NULL;
+
+    status = srtp_create(&srtp_recv, &policy);
+    if (status) {
+        return status;
+    }
+
+    mesg = srtp_create_test_packet(0, 0xcafebabe, &len);
+    if (mesg == NULL) {
+        return srtp_err_status_fail;
+    }
+
+    status = srtp_unprotect(srtp_recv, mesg, &len);
+    if (status != srtp_err_status_parse_err) {
+        return srtp_err_status_fail;
+    }
+
+    status = srtp_dealloc(srtp_recv);
+    if (status) {
+        return status;
+    }
+
+    free(mesg);
+
+    return srtp_err_status_ok;
+}
+
 #ifdef GCM
 srtp_err_status_t srtp_test_empty_payload_gcm(void)
 {
@@ -3828,6 +4216,52 @@ srtp_err_status_t srtp_test_empty_payload_gcm(void)
     status = srtp_dealloc(srtp_snd);
     if (status) {
         return status;
+    }
+
+    status = srtp_dealloc(srtp_recv);
+    if (status) {
+        return status;
+    }
+
+    free(mesg);
+
+    return srtp_err_status_ok;
+}
+
+srtp_err_status_t srtp_test_unprotect_short_packet_gcm_mki(void)
+{
+    srtp_t srtp_recv;
+    srtp_err_status_t status;
+    int len;
+    srtp_policy_t policy;
+    srtp_hdr_t *mesg;
+
+    memset(&policy, 0, sizeof(policy));
+    srtp_crypto_policy_set_aes_gcm_128_16_auth(&policy.rtp);
+    srtp_crypto_policy_set_aes_gcm_128_16_auth(&policy.rtcp);
+    policy.ssrc.type = ssrc_any_inbound;
+    policy.key = NULL;
+    policy.keys = test_keys;
+    policy.num_master_keys = 2;
+    policy.window_size = 128;
+    policy.allow_repeat_tx = 0;
+    policy.next = NULL;
+
+    status = srtp_create(&srtp_recv, &policy);
+    if (status) {
+        return status;
+    }
+
+    mesg = srtp_create_test_packet(0, 0xcafebabe, &len);
+    if (mesg == NULL) {
+        return srtp_err_status_fail;
+    }
+    memcpy((uint8_t *)mesg + len - TEST_MKI_ID_SIZE, test_mki_id,
+           TEST_MKI_ID_SIZE);
+
+    status = srtp_unprotect_mki(srtp_recv, mesg, &len, 1);
+    if (status != srtp_err_status_parse_err) {
+        return srtp_err_status_fail;
     }
 
     status = srtp_dealloc(srtp_recv);
