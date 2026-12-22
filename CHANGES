@@ -2,6 +2,10 @@ Changelog
 
 2.8.4-tentative
 
+#882 - Preserve cryptex settings in srtp_update
+
+#881 - Propagate require_cryptex to cloned streams
+
 #872 - Fix padding in encrypted RTP header extensions (backport of #870)
 
 #866 - Allow cryptex and RFC 6904 in the same policy (backport of #858)

@@ -1,6 +1,6 @@
 Name: libsrtp
 URL: https://github.com/cisco/libsrtp
-Version: b204cdb198a685e85c58e04a03d9ba85999735e1 (2.8.4-tentative)
+Version: 79f8ed9ae4b678c77d806437edc5cfa83cb7ed31 (2.8.4-tentative)
 Update Mechanism: Manual
 License: BSD-3-Clause
 License File: LICENSE
